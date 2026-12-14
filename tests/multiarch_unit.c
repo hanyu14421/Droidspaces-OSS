@@ -140,13 +140,20 @@ static void test_patterns(void) {
 }
 
 static void test_flags(void) {
-  /* The regression: "POC" must never be reported for a POCF handler. */
-  CHECK(flags_line_matches("enabled\nflags: POCF\n", "POCF") == 1);
-  CHECK(flags_line_matches("enabled\nflags: POCF\n", "POC") == 0);
-  CHECK(flags_line_matches("enabled\nflags: POC\n", "POC") == 1);
-  CHECK(flags_line_matches("enabled\nflags: POC\n", "POCF") == 0);
-  CHECK(flags_line_matches("enabled\nflags: PO\n", "POC") == 0);
-  CHECK(flags_line_matches("flags: POCF extra\n", "POCF") == 0);
+  /* No registration flag may carry C, which would let a setuid guest binary
+   * run the interpreter as host root. */
+  CHECK(strchr(DS_HANDLER_FLAGS_F, 'C') == NULL);
+  CHECK(strchr(DS_HANDLER_FLAGS, 'C') == NULL);
+  CHECK(strcmp(DS_HANDLER_FLAGS_F, "POF") == 0);
+  CHECK(strcmp(DS_HANDLER_FLAGS, "PO") == 0);
+
+  /* A shorter flag set must never match a longer one as a prefix. */
+  CHECK(flags_line_matches("enabled\nflags: POF\n", "POF") == 1);
+  CHECK(flags_line_matches("enabled\nflags: POF\n", "PO") == 0);
+  CHECK(flags_line_matches("enabled\nflags: PO\n", "PO") == 1);
+  CHECK(flags_line_matches("enabled\nflags: PO\n", "POF") == 0);
+  CHECK(flags_line_matches("enabled\nflags: POFOC\n", "POF") == 0);
+  CHECK(flags_line_matches("flags: POF extra\n", "POF") == 0);
   CHECK(status_line("interpreter /x\n", "interpreter", "/x") == 1);
   CHECK(status_line("interpreter /x/y\n", "interpreter", "/x") == 0);
 }
@@ -158,19 +165,21 @@ static void test_handler(const char *binfmt) {
   snprintf(path, sizeof(path), "%s/droidspaces-x86_64", binfmt);
 
   snprintf(status, sizeof(status),
-           "enabled\ninterpreter /x/qemu\nflags: POCF\noffset 0\nmagic "
+           "enabled\ninterpreter /x/qemu\nflags: POF\noffset 0\nmagic "
            "%s\nmask %s\n",
            pm, pk);
   wr(path, status, strlen(status));
-  CHECK(handler_matches("x86_64", "/x/qemu", "POCF") == 1);
-  CHECK(handler_matches("x86_64", "/x/qemu", "POC") == 0);
-  CHECK(handler_matches("x86_64", "/other/qemu", "POCF") == 0);
-  CHECK(handler_matches("aarch64", "/x/qemu", "POCF") == 0);
+  CHECK(handler_matches("x86_64", "/x/qemu", "POF") == 1);
+  CHECK(handler_matches("x86_64", "/x/qemu", "PO") == 0);
+  CHECK(handler_matches("x86_64", "/other/qemu", "POF") == 0);
+  CHECK(handler_matches("aarch64", "/x/qemu", "POF") == 0);
+  /* A handler carrying C is never treated as ours, so it is never reused. */
+  CHECK(handler_matches("x86_64", "/x/qemu", "POCF") == 0);
 
   /* register_handler must refuse to touch a handler it did not create. */
   int created = 0, use_fixed = 1;
   snprintf(status, sizeof(status),
-           "enabled\ninterpreter /system/qemu\nflags: POCF\noffset 0\nmagic "
+           "enabled\ninterpreter /system/qemu\nflags: POF\noffset 0\nmagic "
            "%s\nmask %s\n",
            pm, pk);
   wr(path, status, strlen(status));
@@ -185,7 +194,7 @@ static void test_handler(const char *binfmt) {
 
   /* unregister_handler removes a handler it owns. */
   snprintf(status, sizeof(status),
-           "enabled\ninterpreter /x/qemu\nflags: POCF\noffset 0\nmagic "
+           "enabled\ninterpreter /x/qemu\nflags: POF\noffset 0\nmagic "
            "%s\nmask %s\n",
            pm, pk);
   wr(path, status, strlen(status));
@@ -244,13 +253,95 @@ static void test_lease_live(void) {
   CHECK(same_process(99999999, proc_starttime(getpid())) == 0);
   CHECK(lease_live(&l) == 1); /* init alive */
 
-  l.init_pid = 99999999;
-  l.monitor_pid = 99999998;
-  CHECK(lease_live(&l) == 0); /* init and monitor gone: safe to remove */
-
   fill_lease(&l, "x86_64");
   l.ns_inode = 12345; /* does not match this process -> uncertain */
   CHECK(lease_live(&l) == -1);
+}
+
+/* Real lifecycle scenarios that the reviewer asked for. Namespace peer
+ * liveness is injected so the state machine is driven deterministically. */
+static void test_lifecycle(void) {
+  struct ds_lease l;
+  char path[PATH_MAX];
+
+  /* init exits but other guest processes remain: the lease stays active so
+   * the handler and interpreter are not pulled out from under them. */
+  fill_lease(&l, "x86_64");
+  write_lease(&l);
+  test_ns_peers = 1;
+  l.init_pid = 99999999;
+  l.monitor_pid = 99999998;
+  CHECK(lease_live(&l) == 1);
+
+  /* init and monitor gone, namespace empty: now it is safe to remove. */
+  test_ns_peers = 0;
+  CHECK(lease_live(&l) == 0);
+
+  /* Namespace cannot be enumerated: keep and enter conservative recovery. */
+  test_ns_peers = -1;
+  CHECK(lease_live(&l) == -1);
+
+  /* monitor survives an init exit (internal reboot window): active. */
+  fill_lease(&l, "x86_64");
+  test_ns_peers = 0;
+  l.init_pid = 99999999; /* monitor stays getpid(), still alive */
+  CHECK(lease_live(&l) == 1);
+
+  /* monitor killed while init is gone and namespace empty: removable. */
+  l.monitor_pid = 99999998;
+  CHECK(lease_live(&l) == 0);
+
+  /* A recorded namespace that does not match the live init means PID reuse
+   * or a stale lease. Stay conservative rather than adopting it. */
+  fill_lease(&l, "x86_64");
+  l.ns_inode = 12345; /* live init, but recorded ns cannot match it */
+  test_ns_peers = 1;
+  CHECK(lease_live(&l) == -1);
+
+  /* Direct namespace-probe states, including the unknown case that drives
+   * conservative recovery. */
+  test_ns_peers = 1;
+  CHECK(pidns_has_live_process(999) == 1);
+  test_ns_peers = 0;
+  CHECK(pidns_has_live_process(999) == 0);
+  test_ns_peers = -1;
+  CHECK(pidns_has_live_process(999) == -1);
+  test_ns_peers = -2;
+  CHECK(pidns_has_live_process(0) == -1); /* no inode: cannot determine */
+
+  /* release keeps the lease while a guest peer is alive, then removes it. */
+  fill_lease(&l, "x86_64");
+  write_lease(&l);
+  struct ds_config cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  safe_strncpy(cfg.container_name, "ma-test", sizeof(cfg.container_name));
+  safe_strncpy(cfg.multiarch_id, l.id, sizeof(cfg.multiarch_id));
+  cfg.multiarch_active = 1;
+  test_ns_peers = 1;
+  l.init_pid = 99999999;
+  l.monitor_pid = 99999998;
+  write_lease(&l);
+  ds_multiarch_release(&cfg);
+  CHECK(lease_path("ma-test", path, sizeof(path)) == 0);
+  CHECK(access(path, F_OK) == 0); /* lease retained while peer alive */
+
+  test_ns_peers = 0;
+  ds_multiarch_release(&cfg);
+  CHECK(access(path, F_OK) != 0); /* removed once namespace is empty */
+  CHECK(cfg.multiarch_active == 0);
+
+  /* Two architectures coexist: reconcile counts each arch independently, so
+   * an aarch64 container does not block a new x86_64 one. */
+  fill_lease(&l, "aarch64");
+  safe_strncpy(l.name, "arm-peer", sizeof(l.name));
+  memset(l.id, 'c', DS_UUID_LEN);
+  l.id[DS_UUID_LEN] = '\0';
+  write_lease(&l);
+  test_ns_peers = 1;
+  CHECK(reconcile("x86_64") >= 0);
+  CHECK(reconcile("aarch64") >= 0);
+
+  test_ns_peers = -2; /* restore real /proc enumeration */
 }
 
 int main(void) {
@@ -275,6 +366,7 @@ int main(void) {
   test_handler(binfmt);
   test_lease();
   test_lease_live();
+  test_lifecycle();
 
   printf("multiarch unit: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;

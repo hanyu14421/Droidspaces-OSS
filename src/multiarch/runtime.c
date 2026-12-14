@@ -9,8 +9,18 @@
 #include <sys/file.h>
 
 #define DS_LEASE_VERSION 1
-#define DS_HANDLER_FLAGS_F "POCF"
-#define DS_HANDLER_FLAGS "POC"
+/* F pins the interpreter at registration so it survives pivot_root. P keeps
+ * argv[0] for QEMU, O passes the binary by fd. C is deliberately absent: it
+ * makes the kernel derive credentials from the guest binary, so a setuid-root
+ * ELF would run the interpreter as host root. */
+#define DS_HANDLER_FLAGS_F "POF"
+#define DS_HANDLER_FLAGS "PO"
+
+#ifdef DS_MULTIARCH_TEST
+/* White-box tests drive namespace liveness without real PID namespaces.
+ * -2 means enumerate /proc normally; 0/1/-1 are injected states. */
+static int test_ns_peers = -2;
+#endif
 
 struct ds_lease {
   char id[DS_UUID_LEN + 1];
@@ -239,20 +249,70 @@ static int same_process(pid_t pid, unsigned long long start) {
   return now == start ? 1 : 0;
 }
 
+/* 1 = at least one non-zombie process still runs in the namespace,
+ * 0 = the namespace is empty, -1 = cannot determine. A guest process may
+ * exec a foreign ELF at any moment, so a surviving peer pins the interpreter
+ * even after the init and monitor are both gone. Zombies cannot exec, so a
+ * lingering unreaped zombie must not pin the runtime forever. */
+static int pidns_has_live_process(unsigned long ns_inode) {
+#ifdef DS_MULTIARCH_TEST
+  if (test_ns_peers != -2)
+    return test_ns_peers;
+#endif
+  if (!ns_inode)
+    return -1;
+  pid_t *pids = NULL;
+  size_t count = 0;
+  if (collect_pids(&pids, &count) < 0)
+    return -1;
+  int live = 0, unknown = 0;
+  for (size_t i = 0; i < count; i++) {
+    unsigned long ns = ds_get_pid_ns_inode(pids[i]);
+    if (!ns || ns != ns_inode)
+      continue;
+    char buf[512];
+    const char *state = proc_stat_field(pids[i], 3, buf, sizeof(buf));
+    if (!state || !*state) {
+      unknown = 1;
+      continue;
+    }
+    if (*state == 'Z' || *state == 'X' || *state == 'x')
+      continue;
+    live = 1;
+    break;
+  }
+  free(pids);
+  if (live)
+    return 1;
+  return unknown ? -1 : 0;
+}
+
 /* 1 active, 0 safe to remove, -1 keep and enter conservative recovery. */
 static int lease_live(struct ds_lease *lease) {
   if (lease->init_pid > 0) {
     int live = same_process(lease->init_pid, lease->init_start);
     if (live == 0) {
+      /* init is gone. A live monitor still owns a reboot window. But once
+       * both are gone, only an empty PID namespace proves no guest process
+       * can exec a foreign ELF through our handler. */
       int monitor = same_process(lease->monitor_pid, lease->monitor_start);
-      return monitor == 1 ? 1 : (monitor < 0 ? -1 : 0);
+      if (monitor == 1)
+        return 1;
+      if (monitor < 0)
+        return -1;
+      return pidns_has_live_process(lease->ns_inode);
     }
     if (live < 0)
       return -1;
     if (lease->ns_inode) {
       unsigned long ns = ds_get_pid_ns_inode(lease->init_pid);
-      if (!ns)
-        return -1;
+      if (!ns) {
+        /* The init is alive but its ns link is transiently unreadable. Do
+         * not park a healthy container in recovery on a single failed stat;
+         * probe the whole namespace instead. */
+        int peers = pidns_has_live_process(lease->ns_inode);
+        return peers < 0 ? -1 : (peers ? 1 : -1);
+      }
       if (ns != lease->ns_inode)
         return -1;
     }
@@ -269,12 +329,15 @@ static int lease_live(struct ds_lease *lease) {
   pid_t init = ds_cmd_get_pid(lease->name);
   if (init > 0) {
     unsigned long long start = proc_starttime(init);
-    if (start) {
+    unsigned long ns = start ? ds_get_pid_ns_inode(init) : 0;
+    /* Never persist a half-adopted lease. An ns_inode of 0 here would make
+     * every later check unresolvable and pin the lease in recovery forever. */
+    if (start && ns) {
       lease->init_pid = init;
       lease->init_start = start;
       lease->monitor_pid = proc_ppid(proc_ppid(init));
       lease->monitor_start = proc_starttime(lease->monitor_pid);
-      lease->ns_inode = ds_get_pid_ns_inode(init);
+      lease->ns_inode = ns;
       lease->running = 1;
       if (write_lease(lease) == 0)
         return 1;
@@ -552,8 +615,8 @@ static int status_line(const char *status, const char *key, const char *value) {
   return 0;
 }
 
-/* The kernel prints "flags: <chars>". Compare the whole line so that "POC"
- * never matches a handler registered with "POCF". */
+/* The kernel prints "flags: <chars>". Compare the whole line so that "PO"
+ * never matches a handler registered with a different flag set. */
 static int flags_line_matches(const char *status, const char *flags) {
   char want[32];
   int n = snprintf(want, sizeof(want), "flags: %s", flags);
@@ -877,9 +940,13 @@ void ds_multiarch_monitor_update(struct ds_config *cfg) {
   lease.init_start = proc_starttime(cfg->container_pid);
   lease.monitor_pid = getpid();
   lease.monitor_start = proc_starttime(getpid());
-  lease.ns_inode = cfg->ns_inode;
+  lease.ns_inode =
+      cfg->ns_inode ? cfg->ns_inode : ds_get_pid_ns_inode(cfg->container_pid);
   lease.running = 1;
-  if (!lease.init_start || !lease.monitor_start || write_lease(&lease) < 0)
+  /* An active lease with no namespace inode can never be resolved later and
+   * would pin the interpreter in recovery forever. Refuse to publish it. */
+  if (!lease.init_start || !lease.monitor_start || !lease.ns_inode ||
+      write_lease(&lease) < 0)
     recovery_mark("Cannot persist a running container's multiarch lease\n");
   cfg->multiarch_init_start = lease.init_start;
   runtime_unlock(lock);
@@ -905,6 +972,17 @@ void ds_multiarch_release(struct ds_config *cfg) {
       if (live < 0)
         recovery_mark(
             "Cannot confirm whether an emulated container init is alive\n");
+      runtime_unlock(lock);
+      return;
+    }
+    /* init is gone, but a surviving guest process can still exec through the
+     * handler. Keep the lease; a later reconcile retires it once the namespace
+     * is empty. Releasing here would strip the interpreter out from under it.
+     */
+    int peers = pidns_has_live_process(lease.ns_inode);
+    if (peers != 0) {
+      if (peers < 0)
+        recovery_mark("Cannot confirm the emulated PID namespace is empty\n");
       runtime_unlock(lock);
       return;
     }
