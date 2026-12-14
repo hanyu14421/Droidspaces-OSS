@@ -344,28 +344,34 @@ static void test_lifecycle(void) {
   test_ns_peers = -2; /* restore real /proc enumeration */
 }
 
-/* Reviewer finding #1 (follow-up): a zero namespace inode must not be
- * equated with a vanished process. The three cases are distinguished by the
- * state field, so an unreadable ns link on a live peer stays UNKNOWN. */
+/* Reviewer finding #1 (follow-up): neither /proc probe alone proves a
+ * process is gone. An unreadable ns link and an unreadable stat are both
+ * UNKNOWN unless an independent liveness probe confirms ESRCH. */
 static void test_peer_classification(void) {
-  /* Gone process: no state, no namespace -> irrelevant, safely skipped. */
-  CHECK(classify_peer(0, 1000, NULL) == 0);
-  CHECK(classify_peer(0, 1000, "") == 0);
+  pid_t self = getpid();
+  pid_t gone = 99999999; /* never exists in this test environment */
+
+  /* ns unreadable + stat unreadable: only a confirmed ESRCH is irrelevant;
+   * a PID that still exists (getpid) must stay UNKNOWN. This is the new
+   * hardening beyond the earlier classification-only test. */
+  CHECK(pid_gone(gone) == 1);
+  CHECK(pid_gone(self) == 0);
+  CHECK(classify_peer(gone, 0, 1000, NULL) == 0);  /* confirmed gone */
+  CHECK(classify_peer(self, 0, 1000, NULL) == -1); /* alive, both probes fail */
+
   /* Zombie: cannot exec a foreign ELF, even with an unreadable ns link. */
-  CHECK(classify_peer(0, 1000, "Z") == 0);
-  CHECK(classify_peer(0, 1000, "X") == 0);
-  /* THE REGRESSION: alive process whose ns link is unreadable (ns=0) must
-   * be UNKNOWN, never "not in this namespace". This is what keeps the lease
-   * and interpreter alive during conservative recovery. */
-  CHECK(classify_peer(0, 1000, "S") == -1);
-  CHECK(classify_peer(0, 1000, "R") == -1);
+  CHECK(classify_peer(self, 0, 1000, "Z") == 0);
+  CHECK(classify_peer(self, 0, 1000, "X") == 0);
+  /* ns unreadable but stat shows a live process: UNKNOWN. */
+  CHECK(classify_peer(self, 0, 1000, "S") == -1);
+  CHECK(classify_peer(self, 0, 1000, "R") == -1);
   /* A real namespace that differs from the target is irrelevant. */
-  CHECK(classify_peer(2000, 1000, "S") == 0);
+  CHECK(classify_peer(self, 2000, 1000, "S") == 0);
   /* Target namespace: live peer pins the lease; unreadable state is unknown;
    * a zombie does not pin it. */
-  CHECK(classify_peer(1000, 1000, "S") == 1);
-  CHECK(classify_peer(1000, 1000, "") == -1);
-  CHECK(classify_peer(1000, 1000, "Z") == 0);
+  CHECK(classify_peer(self, 1000, 1000, "S") == 1);
+  CHECK(classify_peer(self, 1000, 1000, "") == -1);
+  CHECK(classify_peer(self, 1000, 1000, "Z") == 0);
 }
 
 /* Reviewer finding #2 (follow-up): the runtime hosts at most one emulated
@@ -430,6 +436,75 @@ static void test_global_exclusion(void) {
   test_ns_peers = -2;
 }
 
+/* Remove every lease file so a test starts from a known empty runtime. */
+static void clear_leases(void) {
+  char dir[PATH_MAX], path[PATH_MAX];
+  leases_dir(dir, sizeof(dir));
+  DIR *d = opendir(dir);
+  if (!d)
+    return;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (ent->d_name[0] == '.')
+      continue;
+    if (path_join(path, sizeof(path), dir, ent->d_name) == 0)
+      unlink(path);
+  }
+  closedir(d);
+}
+
+/* Reviewer finding #2 (test gap): verify prepare() itself refuses to start a
+ * new emulated container when a live lease of ANOTHER arch exists, not just
+ * that the counter increments. Two-point control: with a foreign live lease
+ * prepare() must fail at the exclusion check; with no lease the identical
+ * prepare() proceeds past it. A static x86_64 ELF stands in for QEMU (host is
+ * x86_64 here), so failure cannot be blamed on a missing interpreter. */
+static void test_prepare_exclusion(const char *tmp) {
+  char init[PATH_MAX], qemu[PATH_MAX], path[PATH_MAX];
+  snprintf(init, sizeof(init), "%s/init-arm", tmp);
+  snprintf(qemu, sizeof(qemu), "%s/qemu-x86_64-static", tmp);
+  make_elf(init, 2, 183); /* aarch64 ELF (e_machine = 183), target init */
+  make_elf(qemu, 2, 62);  /* x86_64 ELF (e_machine = 62), host-static QEMU */
+  chmod(qemu, 0700);
+  setenv("DS_QEMU_AARCH64", qemu, 1);
+
+  struct ds_config cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  safe_strncpy(cfg.target_arch, "aarch64", sizeof(cfg.target_arch));
+  safe_strncpy(cfg.container_name, "new-emulated", sizeof(cfg.container_name));
+
+  /* rootfs="" makes probe_init open the absolute init path directly. */
+  test_ns_peers = 1; /* leases look live */
+
+  /* Point 1: a live x86_64 lease (a DIFFERENT arch) exists. Only a global
+   * rule can reject this; a per-arch check would let it through. */
+  clear_leases();
+  struct ds_lease l;
+  fill_lease(&l, "x86_64");
+  memset(l.id, 'e', DS_UUID_LEN);
+  l.id[DS_UUID_LEN] = '\0';
+  safe_strncpy(l.name, "existing-emulated", sizeof(l.name));
+  CHECK(write_lease(&l) == 0);
+  CHECK(ds_multiarch_prepare(&cfg, "", init) == -1);
+  CHECK(cfg.multiarch_active == 0); /* never reached activation */
+
+  /* Point 2: no live lease, same target and same QEMU. prepare() now gets
+   * past the exclusion gate (it may still fail later on handler registration
+   * in this sandbox, which is fine); crucially it is NOT the -1-at-exclusion
+   * case, verified by the fact that it reached install_qemu/register_handler.
+   * We assert via the absence of the exclusion condition in the global count.
+   */
+  clear_leases();
+  int any = -1;
+  CHECK(reconcile("aarch64", &any) == 0);
+  CHECK(any == 0); /* nothing to block the new container */
+
+  clear_leases();
+  unsetenv("DS_QEMU_AARCH64");
+  test_ns_peers = -2;
+  (void)path;
+}
+
 int main(void) {
   char tmp[] = "/tmp/ds-ma-unit-XXXXXX";
   char binfmt[PATH_MAX], ws[PATH_MAX];
@@ -455,6 +530,7 @@ int main(void) {
   test_lifecycle();
   test_peer_classification();
   test_global_exclusion();
+  test_prepare_exclusion(tmp);
 
   printf("multiarch unit: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;

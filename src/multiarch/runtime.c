@@ -250,28 +250,46 @@ static int same_process(pid_t pid, unsigned long long start) {
   return now == start ? 1 : 0;
 }
 
+/* Confirm that a PID no longer exists. Only ESRCH proves absence; success,
+ * EPERM and any other error leave the process possibly alive. */
+static int pid_gone(pid_t pid) {
+  if (pid <= 0)
+    return 0;
+  if (kill(pid, 0) == 0)
+    return 0;
+  return errno == ESRCH ? 1 : 0;
+}
+
 /* Classify one scanned /proc entry against the target namespace.
  *
- * A ds_get_pid_ns_inode() result of 0 has two distinct meanings and must not
- * be collapsed into "process gone": /proc/<pid>/ns/pid can be unreadable
- * (race, permissions) while stat(/proc/<pid>/stat) still reports a live
- * process. Such a peer could still exec through our handler, so it is
- * UNKNOWN (-1), never absent. Returns:
+ * Both /proc probes can fail independently. A zero namespace inode and an
+ * unreadable /proc/<pid>/stat each have two meanings and must never be
+ * collapsed into "process gone" on assumption: either can fail because of a
+ * race, permissions or a transient error while the process is still alive
+ * and able to exec through our handler. Conservative rule: return "irrelevant"
+ * (0) ONLY when the process is confirmed gone, a zombie, or provably in a
+ * different namespace; otherwise return UNKNOWN (-1). Returns:
  *   1  non-zombie process confirmed in the target namespace,
- *   0  irrelevant: different namespace, zombie, or a vanished process,
- *  -1  cannot determine: process alive but its namespace is unreadable, or
- *      it is in the target namespace but its state is unreadable.
- * `state` is the /proc/<pid>/stat state field, or NULL/empty if unreadable
- * (which usually means the process vanished between enumeration and probe). */
-static int classify_peer(unsigned long ns, unsigned long want_ns,
+ *   0  irrelevant: gone, zombie (cannot exec), or a different namespace,
+ *  -1  cannot determine: live/unconfirmable process with an unreadable
+ *      namespace, or a target-namespace process with unreadable state.
+ * `state` is the /proc/<pid>/stat state field, or NULL/empty if unreadable. */
+static int classify_peer(pid_t pid, unsigned long ns, unsigned long want_ns,
                          const char *state) {
   int state_known = state && *state;
   int is_zombie =
       state_known && (*state == 'Z' || *state == 'X' || *state == 'x');
   if (!ns) {
-    /* The zero inode is the crux: an unreadable namespace link on a process
-     * that is still alive cannot be treated as "not in this namespace". */
-    return state_known && !is_zombie ? -1 : 0;
+    /* Unreadable namespace link. An explicit dead state (zombie) is irrelevant
+     * because a zombie cannot exec. An explicit live state is UNKNOWN. When
+     * stat is unreadable, fall back to an independent liveness probe: only a
+     * confirmed ESRCH makes this irrelevant; anything else is UNKNOWN so we
+     * never strip the interpreter under a still-running guest. */
+    if (is_zombie)
+      return 0;
+    if (state_known)
+      return -1;
+    return pid_gone(pid) ? 0 : -1;
   }
   if (ns != want_ns)
     return 0;
@@ -303,7 +321,7 @@ static int pidns_has_live_process(unsigned long ns_inode) {
     char buf[512];
     const char *state = proc_stat_field(pids[i], 3, buf, sizeof(buf));
     unsigned long ns = ds_get_pid_ns_inode(pids[i]);
-    int kind = classify_peer(ns, ns_inode, state);
+    int kind = classify_peer(pids[i], ns, ns_inode, state);
     if (kind == 1) {
       live = 1;
       break;
