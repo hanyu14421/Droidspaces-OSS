@@ -26,6 +26,26 @@ In the app, the same setting is the **Target architecture** field; set it before
 
 `--arch` accepts `native` (the default, no emulation) plus `x86_64`, `aarch64`, `armhf`, `x86` and `riscv64`, with common aliases (`amd64`, `arm64`, `armv7l`, `i686`, ...). `droidspaces info` and `info --json` report both `host_arch` and `target_arch`.
 
+### Check which architectures you can run
+
+Use `arches` to see the real choice on the current device instead of guessing:
+
+```bash
+droidspaces arches           # table: state and runnable flag per architecture
+droidspaces arches --json    # machine-readable, for the app / scripts
+```
+
+Each architecture reports a state:
+
+| State | Meaning |
+|-------|---------|
+| `native` | Runs directly on this host; no QEMU needed. |
+| `ready` | Emulated; a static QEMU is installed and `binfmt_misc` works. |
+| `no-qemu` | Emulated, but no static QEMU for this host was found. |
+| `no-binfmt` | A QEMU exists, but `binfmt_misc` is unavailable. |
+
+Only targets with `can_run` set can actually be started with `--arch`. The probe is read-only — it never mounts `binfmt_misc` or registers a handler. The app uses `arches --json` to build its architecture picker.
+
 If you set `--arch` to something other than `native`, the init binary in the rootfs must actually be an ELF of that architecture (or a script whose interpreter is an absolute path to one), otherwise the start is refused. Leaving `--arch` unset still auto-detects an ELF init and refuses to boot a foreign one with a hint to set the flag explicitly.
 
 ## Supported host → guest combinations

@@ -325,7 +325,8 @@ int main(int argc, char **argv) {
       (discovered_cmd && (strcmp(discovered_cmd, "help") == 0 ||
                           strcmp(discovered_cmd, "version") == 0 ||
                           strcmp(discovered_cmd, "mode") == 0 ||
-                          strcmp(discovered_cmd, "check") == 0));
+                          strcmp(discovered_cmd, "check") == 0 ||
+                          strcmp(discovered_cmd, "arches") == 0));
 
   if (!is_daemon_cmd && !is_no_root_cmd && getenv("DS_NO_PROXY") == NULL) {
     int proxy_ret =
@@ -443,6 +444,10 @@ int main(int argc, char **argv) {
   /* Basic info commands */
   if (strcmp(cmd, "check") == 0) {
     ret = check_requirements_detailed(cfg.json_output);
+    goto cleanup;
+  }
+  if (strcmp(cmd, "arches") == 0) {
+    ret = ds_multiarch_arches(cfg.json_output);
     goto cleanup;
   }
   if (strcmp(cmd, "version") == 0) {

@@ -29,4 +29,9 @@ int ds_multiarch_mount_interpreter(struct ds_config *cfg);
 void ds_multiarch_monitor_update(struct ds_config *cfg);
 void ds_multiarch_release(struct ds_config *cfg);
 
+/* Discovery: list the architectures this host can run and whether each is
+ * ready (native, or emulated with a bundled/installed static QEMU + binfmt).
+ * json_output selects machine-readable output for the Android app. */
+int ds_multiarch_arches(int json_output);
+
 #endif /* DS_MULTIARCH_MULTIARCH_H */

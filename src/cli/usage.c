@@ -37,6 +37,8 @@ void print_usage(void) {
          "  show                      List all running containers\n"
          "  scan                      Scan for untracked containers\n"
          "  check                     Check system requirements\n"
+         "  arches [--json]           List runnable target architectures and QEMU "
+         "status\n"
          "  help                      Show this help message\n"
          "  version                   Show version information\n"
          "  mode                      Show whether a daemon is serving "

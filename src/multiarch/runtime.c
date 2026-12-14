@@ -1063,3 +1063,152 @@ void ds_multiarch_release(struct ds_config *cfg) {
     unregister_handler(lease.arch, cfg->qemu_path);
   runtime_unlock(lock);
 }
+
+/* ---- Architecture discovery -------------------------------------------
+ * Report which target architectures this host can run, so callers (the CLI
+ * and the Android app) can offer a real choice instead of guessing. This is
+ * a read-only probe: it never mounts binfmt_misc or registers a handler. */
+
+/* Find a usable static interpreter for `arch` using the same lookup order as
+ * install_qemu(): explicit override, the Multiarch cache, workspace/bin and
+ * the usual system paths. Returns 1 and fills out on success. */
+static int discovery_find_qemu(const char *arch, const char *host, char *out,
+                               size_t size) {
+  char env_name[64];
+  snprintf(env_name, sizeof(env_name), "DS_QEMU_%s", arch);
+  for (char *p = env_name; *p; p++)
+    *p = (char)toupper((unsigned char)*p);
+  const char *override = getenv(env_name);
+  if (override && *override) {
+    if (qemu_valid(override, host)) {
+      safe_strncpy(out, override, size);
+      return 1;
+    }
+    return 0;
+  }
+  char cached[PATH_MAX];
+  qemu_path(arch, cached, sizeof(cached));
+  if (qemu_valid(cached, host)) {
+    safe_strncpy(out, cached, size);
+    return 1;
+  }
+  const char *qemu = ds_multiarch_qemu_name(arch);
+  if (!qemu)
+    return 0;
+  char file[64];
+  snprintf(file, sizeof(file), "qemu-%s-static", qemu);
+  char workspace[PATH_MAX];
+  snprintf(workspace, sizeof(workspace), "%s/bin/%s", get_workspace_dir(),
+           file);
+  if (qemu_valid(workspace, host)) {
+    safe_strncpy(out, workspace, size);
+    return 1;
+  }
+  const char *paths[] = {"/usr/bin", "/usr/local/bin", "/bin", NULL};
+  for (size_t i = 0; paths[i]; i++) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", paths[i], file);
+    if (qemu_valid(path, host)) {
+      safe_strncpy(out, path, size);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Read-only binfmt_misc availability. "register" being writable means the
+ * filesystem is mounted and usable; otherwise it may still be mountable, but
+ * we report that as unavailable here (install would try the mount itself). */
+static int discovery_binfmt_ok(void) {
+  char reg[PATH_MAX];
+  if (path_join(reg, sizeof(reg), binfmt_dir(), "register") < 0)
+    return 0;
+  return access(reg, W_OK) == 0;
+}
+
+struct arch_view {
+  const char *name;
+  const char *qemu;      /* qemu tool name, NULL for native */
+  int native;            /* runs directly on this host */
+  int qemu_ready;        /* static interpreter found and usable */
+  int can_run;           /* overall: native || (qemu_ready && binfmt_ok) */
+  char interpreter[PATH_MAX];
+};
+
+static const char *arch_state(const struct arch_view *v, int binfmt_ok) {
+  if (v->native)
+    return "native";
+  if (!v->qemu_ready)
+    return "no-qemu";
+  return binfmt_ok ? "ready" : "no-binfmt";
+}
+
+int ds_multiarch_arches(int json_output) {
+  const char *host = ds_arch_host();
+  int binfmt_ok = discovery_binfmt_ok();
+  const char *names[] = {"native", "x86_64", "aarch64", "armhf", "x86",
+                         "riscv64", NULL};
+  struct arch_view views[6];
+  size_t n = 0;
+  for (size_t i = 0; names[i]; i++) {
+    struct arch_view *v = &views[n];
+    memset(v, 0, sizeof(*v));
+    v->name = names[i];
+    if (i == 0) {
+      /* "native" is the explicit opt-out of emulation. */
+      v->native = 1;
+      v->can_run = 1;
+    } else {
+      v->native = ds_arch_native_compatible(host, names[i]);
+      v->qemu = ds_multiarch_qemu_name(names[i]);
+      if (v->native) {
+        v->can_run = 1;
+      } else {
+        v->qemu_ready = discovery_find_qemu(names[i], host, v->interpreter,
+                                            sizeof(v->interpreter));
+        v->can_run = v->qemu_ready && binfmt_ok;
+      }
+    }
+    n++;
+  }
+
+  if (json_output) {
+    int first = 1;
+    printf("{");
+    ds_json_str("host_arch", host, &first);
+    ds_json_str("platform", is_android() ? "Android" : "Linux", &first);
+    ds_json_int("binfmt_misc", binfmt_ok, &first);
+    printf(",\"arches\":[");
+    first = 1;
+    for (size_t i = 0; i < n; i++) {
+      struct arch_view *v = &views[i];
+      printf("%s{", first ? "" : ",");
+      first = 0;
+      int inner = 1;
+      ds_json_str("arch", v->name, &inner);
+      ds_json_str("state", arch_state(v, binfmt_ok), &inner);
+      ds_json_int("can_run", v->can_run, &inner);
+      ds_json_int("native", v->native, &inner);
+      if (v->interpreter[0])
+        ds_json_str("interpreter", v->interpreter, &inner);
+      printf("}");
+    }
+    printf("]}");
+  } else {
+    printf("Host: %s (%s)\n", host, is_android() ? "Android" : "Linux");
+    printf("binfmt_misc: %s\n\n", binfmt_ok ? "available" : "unavailable");
+    printf("%-10s %-10s %-9s %s\n", "ARCH", "STATE", "RUNNABLE",
+           "INTERPRETER");
+    for (size_t i = 0; i < n; i++) {
+      struct arch_view *v = &views[i];
+      printf("%-10s %-10s %-9s %s\n", v->name, arch_state(v, binfmt_ok),
+             v->can_run ? "yes" : "no",
+             v->native ? "(native)" :
+             v->qemu_ready ? v->interpreter : "-");
+    }
+    printf("\nUse --arch=<name> with 'start' to run a container for that "
+           "architecture.\n");
+  }
+  printf("\n");
+  return 0;
+}

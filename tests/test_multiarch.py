@@ -106,6 +106,31 @@ class MultiArchCli(unittest.TestCase):
             # key assertion is that loading did not crash on the missing field.
             self.assertNotIn("segmentation", (out.stdout + out.stderr).lower())
 
+    def test_arches_lists_all_targets(self):
+        """arches lists native plus every target, each with a runnable state."""
+        p = self.run_ds("arches")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for arch in ("native", "x86_64", "aarch64", "armhf", "x86", "riscv64"):
+            self.assertIn(arch, p.stdout)
+        self.assertIn("RUNNABLE", p.stdout)
+
+    def test_arches_json_shape(self):
+        """arches --json emits host_arch and a well-formed arches array."""
+        import json
+        p = self.run_ds("arches", "--json")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        data = json.loads(p.stdout)
+        self.assertIn("host_arch", data)
+        self.assertIn("binfmt_misc", data)
+        self.assertEqual(
+            [a["arch"] for a in data["arches"]],
+            ["native", "x86_64", "aarch64", "armhf", "x86", "riscv64"],
+        )
+        for a in data["arches"]:
+            self.assertIn("state", a)
+            self.assertIn("can_run", a)
+            self.assertIn(a["state"], ("native", "ready", "no-qemu", "no-binfmt"))
+
 
 if __name__ == "__main__":
     unittest.main()
