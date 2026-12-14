@@ -59,6 +59,8 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/config/parse.c \
        $(SRC_DIR)/config/load.c \
        $(SRC_DIR)/config/save.c \
+       $(SRC_DIR)/multiarch/arch.c \
+       $(SRC_DIR)/multiarch/runtime.c \
        $(SRC_DIR)/security/jail.c \
        $(SRC_DIR)/security/caps.c \
        $(SRC_DIR)/security/seccomp.c \

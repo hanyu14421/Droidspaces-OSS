@@ -50,6 +50,8 @@ void print_usage(void) {
          "  -r, --rootfs=PATH         Path to rootfs directory\n"
          "  -i, --rootfs-img=PATH     Path to rootfs image (.img)\n"
          "  -h, --hostname=NAME       Set container hostname\n"
+         "      --arch=ARCH           Target: native, x86_64, aarch64, armhf, "
+         "x86, riscv64\n"
          "  -C, --conf=PATH           Load configuration from file\n"
          "      --all                 With stop: every running container, "
          "at once\n\n");

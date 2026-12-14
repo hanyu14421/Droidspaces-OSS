@@ -18,6 +18,8 @@ static void ds_config_serialize_known(FILE *f, struct ds_config *cfg) {
     fprintf(f, "name=%s\n", cfg->container_name);
   if (cfg->hostname[0])
     fprintf(f, "hostname=%s\n", cfg->hostname);
+  if (cfg->target_arch[0])
+    fprintf(f, "target_arch=%s\n", cfg->target_arch);
 
   if (cfg->is_img_mount && cfg->rootfs_img_path[0])
     fprintf(f, "rootfs_path=%s\n", cfg->rootfs_img_path);

@@ -171,6 +171,7 @@ const struct option long_options[] = {
     {"help", no_argument, 0, 286},
     {"version", no_argument, 0, 287},
     {"all", no_argument, 0, 288},
+    {"arch", required_argument, 0, 289},
     {0, 0, 0, 0}};
 
 /* Levenshtein distance, enough to catch a typo in a command or flag name.
@@ -356,6 +357,17 @@ int ds_apply_cli_overrides(int argc, char **argv, struct ds_config *cfg,
     case 'h':
       safe_strncpy(cfg->hostname, optarg, sizeof(cfg->hostname));
       break;
+    case 289: {
+      const char *arch = ds_arch_normalize(optarg);
+      if (!arch) {
+        ds_error("Unknown --arch '%s'. Valid options: native, x86_64, aarch64, "
+                 "armhf, x86, riscv64",
+                 optarg);
+        return -1;
+      }
+      safe_strncpy(cfg->target_arch, arch, sizeof(cfg->target_arch));
+      break;
+    }
     case 'E':
       /* The loader refuses the same paths, so one saved here would be gone
        * from the next start */

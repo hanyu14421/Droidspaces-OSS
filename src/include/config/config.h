@@ -83,6 +83,7 @@ struct ds_config {
   char pidfile[PATH_MAX];            /* Pids/<name>.pid */
   char container_name[256];          /* --name= (mandatory) */
   char hostname[256];                /* --hostname= or container_name */
+  char target_arch[DS_ARCH_LEN];     /* --arch=, empty = native */
   char dns_servers[1024];            /* --dns= (comma/space separated) */
   enum ds_net_mode net_mode;         /* --net=host|nat|none|gateway|macvlan */
   char dns_server_content[1024];     /* In-memory DNS config for boot */
@@ -137,6 +138,13 @@ struct ds_config {
   char img_mount_point[PATH_MAX]; /* where the .img was mounted */
   ds_init_type_t init_type;       /* detected container PID 1 init family */
   char custom_init[PATH_MAX]; /* --init=PATH override (default: /sbin/init) */
+
+  /* Cross-architecture runtime state, never persisted in container.config. */
+  char qemu_path[PATH_MAX];
+  char multiarch_id[DS_UUID_LEN + 1];
+  unsigned long long multiarch_init_start;
+  int multiarch_bind;
+  int multiarch_active;
 
   /* NAT networking synchronization pipes
    * Both pairs start as {-1,-1} (ds_config_init). The monitor creates them

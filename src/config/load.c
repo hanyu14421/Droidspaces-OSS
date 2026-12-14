@@ -116,6 +116,14 @@ int ds_config_load_file(FILE *f, struct ds_config *cfg) {
         ds_warn("config: ignoring invalid container name '%s'", val);
     } else if (strcmp(key, "hostname") == 0) {
       safe_strncpy(cfg->hostname, val, sizeof(cfg->hostname));
+    } else if (strcmp(key, "target_arch") == 0) {
+      const char *arch = ds_arch_normalize(val);
+      if (arch)
+        safe_strncpy(cfg->target_arch, arch, sizeof(cfg->target_arch));
+      else {
+        safe_strncpy(cfg->target_arch, val, sizeof(cfg->target_arch));
+        ds_warn("config: invalid target_arch '%s'; start will be refused", val);
+      }
     } else if (strcmp(key, "rootfs_path") == 0) {
       struct stat st;
       if (stat(val, &st) == 0 && (S_ISREG(st.st_mode) || S_ISBLK(st.st_mode))) {

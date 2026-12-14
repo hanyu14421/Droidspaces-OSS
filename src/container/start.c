@@ -211,6 +211,11 @@ int start_rootfs_locked(struct ds_config *cfg, int *lock_fd, int reuse_mount) {
      * path is already in scope. Detecting here avoids rebuilding the same
      * probe path later solely for shutdown metadata. */
     cfg->init_type = detect_container_init(rootfs_norm);
+    if (ds_multiarch_prepare(cfg, rootfs_norm, init_bin) < 0) {
+      if (cfg->is_img_mount)
+        unmount_rootfs_img(cfg->img_mount_point, cfg->foreground);
+      return -1;
+    }
   }
 
   /* 2b. Android helper servers, before fork so their sockets exist when
@@ -464,6 +469,7 @@ cleanup:
   if (has_side_effects) {
     cleanup_container_resources(cfg, cfg->container_pid, 0, 1 /* force */);
   }
+  ds_multiarch_release(cfg);
   for (int i = 0; i < 2; i++) {
     if (cfg->console_sock[i] >= 0)
       close(cfg->console_sock[i]);

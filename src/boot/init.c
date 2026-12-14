@@ -344,6 +344,8 @@ int internal_boot(struct ds_config *cfg) {
   if (!cfg->reboot_cycle && cfg->bind_count > 0)
     ds_log("Setting up %d custom bind mount(s)...", cfg->bind_count);
   setup_custom_binds(cfg, ".");
+  if (ds_multiarch_mount_interpreter(cfg) < 0)
+    goto boot_fail;
 
   /* 17. pivot_root with MS_MOVE+chroot fallback for ramfs/rootfs environments
    * (e.g. Android recovery) where pivot_root(2) always returns EINVAL because

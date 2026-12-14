@@ -87,6 +87,7 @@
 #define DS_AUTHOR "ravindu644"
 #define DS_REPO "https://github.com/ravindu644/Droidspaces-OSS"
 #define DS_UUID_LEN 32
+#define DS_ARCH_LEN 16
 #define DS_STOP_TIMEOUT 15       /* seconds */
 #define DS_RETRY_DELAY_US 200000 /* 200ms */
 #define DS_REBOOT_EXIT 249       /* exit code: in-container reboot */
@@ -158,6 +159,7 @@
 #include "dev/dev.h"
 #include "hw/hw.h"
 #include "monitor/monitor.h"
+#include "multiarch/multiarch.h"
 #include "rootfs/rootfs.h"
 #include "security/security.h"
 #include "status/status.h"

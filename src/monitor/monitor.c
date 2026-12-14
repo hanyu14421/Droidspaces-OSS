@@ -404,6 +404,7 @@ reboot_loop:;
    * container_pid is 0 if the intermediate never sent it; then
    * ds_get_pid_ns_inode(0) returns 0 and update skips safely. */
   cfg->ns_inode = ds_get_pid_ns_inode(cfg->container_pid);
+  ds_multiarch_monitor_update(cfg);
 
   /* From here the host can ask what this boot runs with. Before the
    * lifecycle lock is let go and start returns, so a stop waiting on either
@@ -767,6 +768,8 @@ monitor_cleanup_and_exit:
     close(cfg->console_fwd[1]);
     cfg->console_fwd[1] = -1;
   }
+
+  ds_multiarch_release(cfg);
 
   /* Free dynamically allocated configuration members before exit */
   ds_config_free(cfg);

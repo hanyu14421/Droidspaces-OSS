@@ -117,6 +117,9 @@ int show_info(struct ds_config *cfg, int trust_cfg_pid) {
     printf("{");
     ds_json_str("host_platform", is_android() ? "Android" : "Linux", &first);
     ds_json_str("host_arch", get_architecture(), &first);
+    ds_json_str("target_arch",
+                cfg->target_arch[0] ? cfg->target_arch : get_architecture(),
+                &first);
     ds_json_status(&st, &first);
     ds_json_int("ram_total_kb", ram_total, &first);
 
@@ -220,6 +223,8 @@ int show_info(struct ds_config *cfg, int trust_cfg_pid) {
     printf("\n" C_GREEN "Container:" C_RESET " %s (RUNNING)\n",
            cfg->container_name);
     printf("  PID: %d\n", pid);
+    printf("  Architecture: %s\n",
+           cfg->target_arch[0] ? cfg->target_arch : get_architecture());
 
     char pretty[256];
     char osr_path[PATH_MAX];
