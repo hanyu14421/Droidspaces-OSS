@@ -175,8 +175,21 @@ val buildBackend = tasks.register<Exec>("buildBackend") {
     inputs.property("gitRev", gitRev)
     outputs.files(phoneArches.flatMap { listOf(repo.file("output/droidspaces-$it"), repo.file("output/busybox-$it")) })
 }
+// Static QEMU interpreters for cross-architecture containers. Android has no
+// system qemu, so the APK bundles them. Pinned + SHA256-verified by the script;
+// its stamp makes reruns a no-op. output/qemu/<host>/ is copied verbatim into
+// assets/binaries/qemu/<host>/, matching the paths BinaryInstaller deploys.
+val fetchQemu = tasks.register<Exec>("fetchQemu") {
+    workingDir(repo)
+    commandLine(listOf("make", "qemu-static"))
+    inputs.file(repo.file("scripts/fetch-qemu-static.sh"))
+    outputs.dir(repo.dir("output/qemu"))
+}
 val backendAssets = tasks.register<Sync>("backendAssets") {
     from(buildBackend)
+    from(fetchQemu) {
+        into("qemu")
+    }
     into(generatedDir.dir("assets/binaries"))
 }
 

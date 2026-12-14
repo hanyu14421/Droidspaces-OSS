@@ -194,7 +194,7 @@ find-cc = $(shell command -v $(1)-gcc 2>/dev/null)
 NO_CC = On an amd64 Debian 13, run: sudo scripts/debian-musl-cross.sh
 
 .PHONY: all help clean native x86_64 aarch64 armhf x86 riscv64 all-build all-tarball debug-hardened format bump test \
-        busybox-x86_64 busybox-aarch64 busybox-armhf busybox-x86
+        busybox-x86_64 busybox-aarch64 busybox-armhf busybox-x86 qemu-static
 
 all: help
 
@@ -213,6 +213,7 @@ help:
 	@echo "  make all-build   - Build for all supported architectures"
 	@echo "  make all-tarball - Build all and create unified distribution"
 	@echo "  make busybox-<arch> - BusyBox for the app (aarch64, armhf, x86_64, x86)"
+	@echo "  make qemu-static  - Fetch static QEMU interpreters bundled into the app"
 	@echo ""
 	@echo "Options:"
 	@echo "  V=1            - Show full compiler commands"
@@ -293,6 +294,12 @@ busybox-x86_64 busybox-aarch64 busybox-armhf busybox-x86: busybox-%:
 		EXTRA_CFLAGS="-flto -Os -ffunction-sections -fdata-sections" \
 		EXTRA_LDFLAGS="-flto -Wl,--gc-sections" -j$(NPROC) busybox && \
 	cp $$o/busybox $(OUT_DIR)/$@ && echo "[+] Built: $(OUT_DIR)/$@"
+
+# Static QEMU user-mode interpreters for the Android app. Pinned+verified by
+# the script; the stamp inside output/qemu makes reruns a no-op. The app's
+# Gradle build calls this via its own task, but it is handy standalone too.
+qemu-static:
+	@sh scripts/fetch-qemu-static.sh "$(CURDIR)/$(OUT_DIR)/qemu"
 
 debug-hardened:
 	@echo "[*] Building hardened debug binary..."

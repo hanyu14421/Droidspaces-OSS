@@ -37,6 +37,10 @@ CONFIG_PID_NS=y
 CONFIG_UTS_NS=y
 CONFIG_IPC_NS=y
 
+# Multi-architecture containers (--arch): transparent QEMU user-mode
+# execution. Optional; native containers do not need it.
+CONFIG_BINFMT_MISC=y
+
 # Seccomp support
 CONFIG_SECCOMP=y
 CONFIG_SECCOMP_FILTER=y
@@ -210,6 +214,10 @@ CONFIG_POSIX_MQUEUE=y
 CONFIG_IPC_NS=y
 CONFIG_PID_NS=y
 
+# Multi-architecture containers (--arch): transparent QEMU user-mode
+# execution. Optional and ABI-safe; native containers do not need it.
+CONFIG_BINFMT_MISC=y
+
 # HW Access Support
 CONFIG_DEVTMPFS=y
 
@@ -311,6 +319,7 @@ Use a build made for your exact kernel version. Modules do not stay loaded acros
 | OverlayFS | `CONFIG_OVERLAY_FS` | Volatile mode is unavailable. |
 | FUSE, TUN | `CONFIG_FUSE_FS`, `CONFIG_TUN` | FUSE filesystems and VPNs inside the container do not work. |
 | User namespaces | `CONFIG_USER_NS` | **Allow Sandboxing** is unavailable. |
+| binfmt_misc | `CONFIG_BINFMT_MISC`, `/proc/sys/fs/binfmt_misc` writable | Cross-architecture containers (`--arch`) are unavailable; native containers still work. |
 | Memory, CPU and process limits, pinning to cores | `CONFIG_MEMCG`, `CONFIG_CFS_BANDWIDTH`, `CONFIG_CGROUP_PIDS`, `CONFIG_CPUSETS` (with `CONFIG_CPUSETS_V1` on 6.12 and later where cpuset is v1), and no `cgroup_disable=` for them on the kernel command line | That limit is skipped. |
 | Swap limit | `CONFIG_MEMCG_SWAP` with swap accounting on, `swapaccount=1` before 5.8 | A memory-limited container can still use swap. |
 | CPU usage accounting | `CONFIG_CGROUP_CPUACCT` on kernels before 4.15 | `info` shows no CPU usage, and a CPU-limited container sees the host's figures in `/proc/stat`. |
