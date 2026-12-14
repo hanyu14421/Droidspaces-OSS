@@ -1,0 +1,281 @@
+/*
+ * White-box tests for the multiarch runtime.
+ *
+ * Compiled with -DDS_MULTIARCH_TEST and with arch.c/runtime.c included so the
+ * internal state machine can be driven without a real kernel binfmt_misc or a
+ * real emulated container. The binfmt directory, workspace and reported host
+ * architecture are redirected to temporary directories via environment
+ * variables; nothing touches host system handlers.
+ */
+
+#include "droidspaces.h"
+#include <sys/file.h>
+
+#include "../src/multiarch/arch.c"
+#include "../src/multiarch/runtime.c"
+
+static int checks, failures;
+#define CHECK(c)                                                               \
+  do {                                                                         \
+    checks++;                                                                  \
+    if (!(c)) {                                                                \
+      failures++;                                                              \
+      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);             \
+    }                                                                          \
+  } while (0)
+
+static void wr(const char *path, const void *data, size_t n) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd >= 0) {
+    ssize_t w = write(fd, data, n);
+    (void)w;
+    close(fd);
+  }
+}
+
+/* A minimal, valid ELF header with no program headers (hence no PT_INTERP). */
+static void make_elf(const char *path, unsigned char cls, uint16_t machine) {
+  unsigned char eh[64] = {0};
+  eh[0] = 0x7f;
+  eh[1] = 'E';
+  eh[2] = 'L';
+  eh[3] = 'F';
+  eh[4] = cls;
+  eh[5] = 1;  /* little endian */
+  eh[6] = 1;  /* version */
+  eh[16] = 2; /* ET_EXEC */
+  eh[18] = (unsigned char)(machine & 0xff);
+  eh[19] = (unsigned char)(machine >> 8);
+  eh[20] = 1;
+  wr(path, eh, sizeof(eh));
+}
+
+static void test_arch(void) {
+  CHECK(strcmp(ds_arch_normalize("amd64"), "x86_64") == 0);
+  CHECK(strcmp(ds_arch_normalize("ARM64"), "aarch64") == 0);
+  CHECK(strcmp(ds_arch_normalize("i686"), "x86") == 0);
+  CHECK(strcmp(ds_arch_normalize("armv7l"), "armhf") == 0);
+  CHECK(strcmp(ds_arch_normalize("riscv64"), "riscv64") == 0);
+  CHECK(strcmp(ds_arch_normalize("native"), "") == 0);
+  CHECK(ds_arch_normalize("") == NULL ||
+        strcmp(ds_arch_normalize(""), "") == 0);
+  CHECK(ds_arch_normalize("bogus") == NULL);
+  CHECK(ds_arch_normalize(NULL) == NULL ||
+        strcmp(ds_arch_normalize(NULL), "") == 0);
+
+  CHECK(ds_arch_native_compatible("x86_64", "x86_64") == 1);
+  CHECK(ds_arch_native_compatible("x86_64", "x86") == 1);
+  CHECK(ds_arch_native_compatible("x86_64", "aarch64") == 0);
+  CHECK(ds_arch_native_compatible("aarch64", "armhf") == 1);
+  CHECK(ds_arch_native_compatible("aarch64", "x86_64") == 0);
+  CHECK(ds_arch_native_compatible("aarch64", "") == 1);
+
+  CHECK(strcmp(ds_multiarch_qemu_name("x86_64"), "x86_64") == 0);
+  CHECK(strcmp(ds_multiarch_qemu_name("armhf"), "arm") == 0);
+  CHECK(ds_multiarch_qemu_name("bogus") == NULL);
+}
+
+static void test_elf(const char *dir) {
+  char path[PATH_MAX];
+  struct ds_elf_info info;
+
+  snprintf(path, sizeof(path), "%s/x64.elf", dir);
+  make_elf(path, 2, 62);
+  CHECK(ds_elf_probe(path, &info) == 0);
+  CHECK(strcmp(info.arch, "x86_64") == 0);
+  CHECK(info.elf_class == 2);
+  CHECK(info.has_interpreter == 0);
+
+  snprintf(path, sizeof(path), "%s/arm64.elf", dir);
+  make_elf(path, 2, 183);
+  CHECK(ds_elf_probe(path, &info) == 0);
+  CHECK(strcmp(info.arch, "aarch64") == 0);
+
+  snprintf(path, sizeof(path), "%s/armhf.elf", dir);
+  make_elf(path, 1, 40);
+  CHECK(ds_elf_probe(path, &info) == 0);
+  CHECK(strcmp(info.arch, "armhf") == 0);
+  CHECK(info.elf_class == 1);
+
+  snprintf(path, sizeof(path), "%s/riscv.elf", dir);
+  make_elf(path, 2, 243);
+  CHECK(ds_elf_probe(path, &info) == 0);
+  CHECK(strcmp(info.arch, "riscv64") == 0);
+
+  snprintf(path, sizeof(path), "%s/script", dir);
+  wr(path, "#!/bin/sh\necho hi\n", 16);
+  CHECK(ds_elf_probe(path, &info) == 1);
+
+  snprintf(path, sizeof(path), "%s/bad", dir);
+  {
+    unsigned char bad[24];
+    memset(bad, 'z', sizeof(bad));
+    bad[0] = 0x7f;
+    bad[1] = 'E';
+    bad[2] = 'L';
+    bad[3] = 'F';
+    bad[4] = 9; /* invalid ELF class */
+    wr(path, bad, sizeof(bad));
+  }
+  CHECK(ds_elf_probe(path, &info) == -1);
+
+  snprintf(path, sizeof(path), "%s/missing", dir);
+  CHECK(ds_elf_probe(path, &info) == -1);
+}
+
+static void test_patterns(void) {
+  char magic[81], mask[81], pm[41], pk[41];
+  CHECK(binfmt_patterns("x86_64", magic, sizeof(magic), mask, sizeof(mask), pm,
+                        sizeof(pm), pk, sizeof(pk)) == 0);
+  CHECK(strlen(pm) == 40 && strncmp(pm, "7f454c46", 8) == 0);
+  /* magic is 20 bytes; byte 18 is e_machine's low byte => hex at offset 36 */
+  CHECK(strncmp(pm + 36, "3e00", 4) == 0); /* e_machine = 62 (x86_64) */
+  CHECK(strlen(pk) == 40 && strncmp(pk, "ffffffffffffff", 14) == 0);
+  CHECK(strcmp(pk + 32, "feffffff") == 0); /* mask bytes 16..19 */
+  CHECK(binfmt_patterns("aarch64", magic, sizeof(magic), mask, sizeof(mask), pm,
+                        sizeof(pm), pk, sizeof(pk)) == 0);
+  CHECK(strncmp(pm + 36, "b700", 4) == 0); /* e_machine = 183 (aarch64) */
+  CHECK(binfmt_patterns("bogus", magic, sizeof(magic), mask, sizeof(mask), pm,
+                        sizeof(pm), pk, sizeof(pk)) == -1);
+}
+
+static void test_flags(void) {
+  /* The regression: "POC" must never be reported for a POCF handler. */
+  CHECK(flags_line_matches("enabled\nflags: POCF\n", "POCF") == 1);
+  CHECK(flags_line_matches("enabled\nflags: POCF\n", "POC") == 0);
+  CHECK(flags_line_matches("enabled\nflags: POC\n", "POC") == 1);
+  CHECK(flags_line_matches("enabled\nflags: POC\n", "POCF") == 0);
+  CHECK(flags_line_matches("enabled\nflags: PO\n", "POC") == 0);
+  CHECK(flags_line_matches("flags: POCF extra\n", "POCF") == 0);
+  CHECK(status_line("interpreter /x\n", "interpreter", "/x") == 1);
+  CHECK(status_line("interpreter /x/y\n", "interpreter", "/x") == 0);
+}
+
+static void test_handler(const char *binfmt) {
+  char pm[41], pk[41], magic[81], mask[81], status[512], path[PATH_MAX];
+  binfmt_patterns("x86_64", magic, sizeof(magic), mask, sizeof(mask), pm,
+                  sizeof(pm), pk, sizeof(pk));
+  snprintf(path, sizeof(path), "%s/droidspaces-x86_64", binfmt);
+
+  snprintf(status, sizeof(status),
+           "enabled\ninterpreter /x/qemu\nflags: POCF\noffset 0\nmagic "
+           "%s\nmask %s\n",
+           pm, pk);
+  wr(path, status, strlen(status));
+  CHECK(handler_matches("x86_64", "/x/qemu", "POCF") == 1);
+  CHECK(handler_matches("x86_64", "/x/qemu", "POC") == 0);
+  CHECK(handler_matches("x86_64", "/other/qemu", "POCF") == 0);
+  CHECK(handler_matches("aarch64", "/x/qemu", "POCF") == 0);
+
+  /* register_handler must refuse to touch a handler it did not create. */
+  int created = 0, use_fixed = 1;
+  snprintf(status, sizeof(status),
+           "enabled\ninterpreter /system/qemu\nflags: POCF\noffset 0\nmagic "
+           "%s\nmask %s\n",
+           pm, pk);
+  wr(path, status, strlen(status));
+  errno = 0;
+  CHECK(register_handler("x86_64", "/x/qemu", &use_fixed, &created) == -1);
+  CHECK(errno == EEXIST);
+  char back[512];
+  CHECK(read_file(path, back, sizeof(back)) > 0);
+  /* Untouched: still the pre-existing handler, not our interpreter. */
+  CHECK(strstr(back, "/system/qemu") != NULL);
+  CHECK(strstr(back, "/x/qemu") == NULL);
+
+  /* unregister_handler removes a handler it owns. */
+  snprintf(status, sizeof(status),
+           "enabled\ninterpreter /x/qemu\nflags: POCF\noffset 0\nmagic "
+           "%s\nmask %s\n",
+           pm, pk);
+  wr(path, status, strlen(status));
+  unregister_handler("x86_64", "/x/qemu");
+  CHECK(read_file(path, back, sizeof(back)) > 0);
+  /* write_pseudo("−1") starts with the unregister marker (the kernel pseudo
+   * file would make the entry disappear; a regular file keeps the tail). */
+  CHECK(strncmp(back, "-1", 2) == 0);
+}
+
+static void fill_lease(struct ds_lease *l, const char *arch) {
+  memset(l, 0, sizeof(*l));
+  memset(l->id, 'a', DS_UUID_LEN);
+  l->id[DS_UUID_LEN] = '\0';
+  safe_strncpy(l->name, "ma-test", sizeof(l->name));
+  safe_strncpy(l->arch, arch, sizeof(l->arch));
+  l->owner_pid = getpid();
+  l->owner_start = proc_starttime(getpid());
+  l->init_pid = getpid();
+  l->init_start = proc_starttime(getpid());
+  l->monitor_pid = getpid();
+  l->monitor_start = proc_starttime(getpid());
+  l->running = 1;
+}
+
+static void test_lease(void) {
+  struct ds_lease l, r;
+  char path[PATH_MAX];
+  fill_lease(&l, "x86_64");
+  CHECK(write_lease(&l) == 0);
+  CHECK(lease_path("ma-test", path, sizeof(path)) == 0);
+  CHECK(read_lease(path, &r) == 0);
+  CHECK(strcmp(r.id, l.id) == 0);
+  CHECK(strcmp(r.name, l.name) == 0);
+  CHECK(strcmp(r.arch, l.arch) == 0);
+  CHECK(r.owner_pid == l.owner_pid && r.owner_start == l.owner_start);
+  CHECK(r.init_pid == l.init_pid && r.init_start == l.init_start);
+  CHECK(r.monitor_pid == l.monitor_pid && r.monitor_start == l.monitor_start);
+  CHECK(r.running == 1);
+
+  /* A corrupt lease is rejected, which drives conservative recovery. */
+  wr(path, "version=1\nid=xyz\nname=ma-test\narch=x86_64\n", 43);
+  CHECK(read_lease(path, &r) == -1);
+
+  fill_lease(&l, "x86_64");
+  CHECK(valid_id(l.id) == 1);
+  safe_strncpy(l.id, "short", sizeof(l.id));
+  CHECK(valid_id(l.id) == 0);
+}
+
+static void test_lease_live(void) {
+  struct ds_lease l;
+  fill_lease(&l, "x86_64");
+  l.ns_inode = 0;
+  CHECK(same_process(getpid(), proc_starttime(getpid())) == 1);
+  CHECK(same_process(99999999, proc_starttime(getpid())) == 0);
+  CHECK(lease_live(&l) == 1); /* init alive */
+
+  l.init_pid = 99999999;
+  l.monitor_pid = 99999998;
+  CHECK(lease_live(&l) == 0); /* init and monitor gone: safe to remove */
+
+  fill_lease(&l, "x86_64");
+  l.ns_inode = 12345; /* does not match this process -> uncertain */
+  CHECK(lease_live(&l) == -1);
+}
+
+int main(void) {
+  char tmp[] = "/tmp/ds-ma-unit-XXXXXX";
+  char binfmt[PATH_MAX], ws[PATH_MAX];
+  if (!mkdtemp(tmp)) {
+    fprintf(stderr, "mkdtemp failed\n");
+    return 2;
+  }
+  snprintf(binfmt, sizeof(binfmt), "%s/binfmt", tmp);
+  snprintf(ws, sizeof(ws), "%s/ws", tmp);
+  mkdir_p(binfmt, 0700);
+  mkdir_p(ws, 0700);
+  setenv("DS_TEST_BINFMT_DIR", binfmt, 1);
+  setenv("DS_TEST_WORKSPACE", ws, 1);
+  setenv("DS_TEST_HOST_ARCH", "x86_64", 1);
+
+  test_arch();
+  test_elf(tmp);
+  test_patterns();
+  test_flags();
+  test_handler(binfmt);
+  test_lease();
+  test_lease_live();
+
+  printf("multiarch unit: %d checks, %d failures\n", checks, failures);
+  return failures ? 1 : 0;
+}
