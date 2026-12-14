@@ -38,7 +38,8 @@ struct ds_lease {
 
 struct reconcile_state {
   const char *arch;
-  int active;
+  int active;     /* live leases matching arch (for interpreter replacement) */
+  int active_any; /* live leases of ANY arch (global single-container rule) */
   int uncertain;
 };
 
@@ -249,6 +250,38 @@ static int same_process(pid_t pid, unsigned long long start) {
   return now == start ? 1 : 0;
 }
 
+/* Classify one scanned /proc entry against the target namespace.
+ *
+ * A ds_get_pid_ns_inode() result of 0 has two distinct meanings and must not
+ * be collapsed into "process gone": /proc/<pid>/ns/pid can be unreadable
+ * (race, permissions) while stat(/proc/<pid>/stat) still reports a live
+ * process. Such a peer could still exec through our handler, so it is
+ * UNKNOWN (-1), never absent. Returns:
+ *   1  non-zombie process confirmed in the target namespace,
+ *   0  irrelevant: different namespace, zombie, or a vanished process,
+ *  -1  cannot determine: process alive but its namespace is unreadable, or
+ *      it is in the target namespace but its state is unreadable.
+ * `state` is the /proc/<pid>/stat state field, or NULL/empty if unreadable
+ * (which usually means the process vanished between enumeration and probe). */
+static int classify_peer(unsigned long ns, unsigned long want_ns,
+                         const char *state) {
+  int state_known = state && *state;
+  int is_zombie =
+      state_known && (*state == 'Z' || *state == 'X' || *state == 'x');
+  if (!ns) {
+    /* The zero inode is the crux: an unreadable namespace link on a process
+     * that is still alive cannot be treated as "not in this namespace". */
+    return state_known && !is_zombie ? -1 : 0;
+  }
+  if (ns != want_ns)
+    return 0;
+  if (!state_known)
+    return -1;
+  if (is_zombie)
+    return 0;
+  return 1;
+}
+
 /* 1 = at least one non-zombie process still runs in the namespace,
  * 0 = the namespace is empty, -1 = cannot determine. A guest process may
  * exec a foreign ELF at any moment, so a surviving peer pins the interpreter
@@ -267,19 +300,16 @@ static int pidns_has_live_process(unsigned long ns_inode) {
     return -1;
   int live = 0, unknown = 0;
   for (size_t i = 0; i < count; i++) {
-    unsigned long ns = ds_get_pid_ns_inode(pids[i]);
-    if (!ns || ns != ns_inode)
-      continue;
     char buf[512];
     const char *state = proc_stat_field(pids[i], 3, buf, sizeof(buf));
-    if (!state || !*state) {
-      unknown = 1;
-      continue;
+    unsigned long ns = ds_get_pid_ns_inode(pids[i]);
+    int kind = classify_peer(ns, ns_inode, state);
+    if (kind == 1) {
+      live = 1;
+      break;
     }
-    if (*state == 'Z' || *state == 'X' || *state == 'x')
-      continue;
-    live = 1;
-    break;
+    if (kind < 0)
+      unknown = 1;
   }
   free(pids);
   if (live)
@@ -394,12 +424,18 @@ static void adopt_monitor(struct ds_config *booted, pid_t pid, void *arg) {
     state->uncertain = 1;
     return;
   }
+  /* Every adopted live container counts globally, regardless of arch. */
+  state->active_any++;
   if (state->arch && strcmp(state->arch, arch) == 0)
     state->active++;
 }
 
-static int reconcile(const char *arch) {
-  struct reconcile_state state = {.arch = arch, .active = 0, .uncertain = 0};
+/* Returns the number of live leases for `arch`, or -1 if state is uncertain.
+ * When `active_any` is non-NULL it receives the number of live leases across
+ * all architectures, used to enforce the global single-container policy. */
+static int reconcile(const char *arch, int *active_any) {
+  struct reconcile_state state = {
+      .arch = arch, .active = 0, .active_any = 0, .uncertain = 0};
   char dir[PATH_MAX];
   leases_dir(dir, sizeof(dir));
   DIR *d = opendir(dir);
@@ -425,6 +461,7 @@ static int reconcile(const char *arch) {
     }
     if (live < 0)
       state.uncertain = 1;
+    state.active_any++;
     if (arch && strcmp(arch, lease.arch) == 0)
       state.active++;
   }
@@ -432,6 +469,8 @@ static int reconcile(const char *arch) {
     closedir(d);
 
   ds_cmd_for_each(adopt_monitor, &state);
+  if (active_any)
+    *active_any = state.active_any;
   if (state.uncertain)
     recovery_mark("Multiarch runtime state is uncertain; new emulated "
                   "containers are refused\n");
@@ -835,10 +874,22 @@ int ds_multiarch_prepare(struct ds_config *cfg, const char *rootfs,
     ds_error("Multiarch: cannot take the runtime lock: %s", strerror(errno));
     return -1;
   }
-  int active = reconcile(target);
+  int active_any = 0;
+  int active = reconcile(target, &active_any);
   if (active < 0) {
     ds_error("Multiarch: runtime state is uncertain; refusing a new emulated "
              "container");
+    runtime_unlock(lock);
+    return -1;
+  }
+  /* Product semantics: the Droidspaces-managed cross-architecture runtime
+   * hosts at most one emulated container at a time. A live lease of ANY
+   * architecture (including one re-adopted after a daemon restart) blocks a
+   * new launch. Native containers returned above and are unaffected. */
+  if (active_any > 0) {
+    ds_error("Multiarch: another emulated container is still running; this "
+             "runtime supports only one cross-architecture container at a "
+             "time");
     runtime_unlock(lock);
     return -1;
   }
@@ -989,7 +1040,7 @@ void ds_multiarch_release(struct ds_config *cfg) {
   }
   unlink(path);
   cfg->multiarch_active = 0;
-  int active = reconcile(lease.arch);
+  int active = reconcile(lease.arch, NULL);
   if (active == 0)
     unregister_handler(lease.arch, cfg->qemu_path);
   runtime_unlock(lock);

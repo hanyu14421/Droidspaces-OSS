@@ -338,10 +338,96 @@ static void test_lifecycle(void) {
   l.id[DS_UUID_LEN] = '\0';
   write_lease(&l);
   test_ns_peers = 1;
-  CHECK(reconcile("x86_64") >= 0);
-  CHECK(reconcile("aarch64") >= 0);
+  CHECK(reconcile("x86_64", NULL) >= 0);
+  CHECK(reconcile("aarch64", NULL) >= 0);
 
   test_ns_peers = -2; /* restore real /proc enumeration */
+}
+
+/* Reviewer finding #1 (follow-up): a zero namespace inode must not be
+ * equated with a vanished process. The three cases are distinguished by the
+ * state field, so an unreadable ns link on a live peer stays UNKNOWN. */
+static void test_peer_classification(void) {
+  /* Gone process: no state, no namespace -> irrelevant, safely skipped. */
+  CHECK(classify_peer(0, 1000, NULL) == 0);
+  CHECK(classify_peer(0, 1000, "") == 0);
+  /* Zombie: cannot exec a foreign ELF, even with an unreadable ns link. */
+  CHECK(classify_peer(0, 1000, "Z") == 0);
+  CHECK(classify_peer(0, 1000, "X") == 0);
+  /* THE REGRESSION: alive process whose ns link is unreadable (ns=0) must
+   * be UNKNOWN, never "not in this namespace". This is what keeps the lease
+   * and interpreter alive during conservative recovery. */
+  CHECK(classify_peer(0, 1000, "S") == -1);
+  CHECK(classify_peer(0, 1000, "R") == -1);
+  /* A real namespace that differs from the target is irrelevant. */
+  CHECK(classify_peer(2000, 1000, "S") == 0);
+  /* Target namespace: live peer pins the lease; unreadable state is unknown;
+   * a zombie does not pin it. */
+  CHECK(classify_peer(1000, 1000, "S") == 1);
+  CHECK(classify_peer(1000, 1000, "") == -1);
+  CHECK(classify_peer(1000, 1000, "Z") == 0);
+}
+
+/* Reviewer finding #2 (follow-up): the runtime hosts at most one emulated
+ * container globally. active_any counts live leases across architectures,
+ * while the per-arch active count stays independent for interpreter checks. */
+static void test_global_exclusion(void) {
+  char dir[PATH_MAX], path[PATH_MAX];
+  leases_dir(dir, sizeof(dir));
+  /* Start from a clean lease set. */
+  DIR *d = opendir(dir);
+  if (d) {
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+      if (ent->d_name[0] == '.')
+        continue;
+      if (path_join(path, sizeof(path), dir, ent->d_name) == 0)
+        unlink(path);
+    }
+    closedir(d);
+  }
+  test_ns_peers = 1; /* all leases look live */
+
+  /* One live x86_64 lease: global and per-arch counts both 1. */
+  struct ds_lease l;
+  fill_lease(&l, "x86_64");
+  memset(l.id, 'a', DS_UUID_LEN);
+  l.id[DS_UUID_LEN] = '\0';
+  CHECK(write_lease(&l) == 0);
+  int any = -1;
+  CHECK(reconcile("x86_64", &any) == 1); /* per-arch active */
+  CHECK(any == 1);                       /* global active */
+
+  /* Add a live aarch64 lease: global count rises to 2, but each arch still
+   * reports 1. It is the global count that blocks a new launch. */
+  fill_lease(&l, "aarch64");
+  memset(l.id, 'b', DS_UUID_LEN);
+  l.id[DS_UUID_LEN] = '\0';
+  safe_strncpy(l.name, "arm-peer", sizeof(l.name));
+  CHECK(write_lease(&l) == 0);
+  any = -1;
+  CHECK(reconcile("x86_64", &any) == 1);
+  CHECK(any == 2);
+  any = -1;
+  CHECK(reconcile("aarch64", &any) == 1);
+  CHECK(any == 2);
+
+  /* NULL out-param keeps the release path working unchanged. */
+  CHECK(reconcile("x86_64", NULL) == 1);
+
+  /* Clean up so later tests are not affected. */
+  d = opendir(dir);
+  if (d) {
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+      if (ent->d_name[0] == '.')
+        continue;
+      if (path_join(path, sizeof(path), dir, ent->d_name) == 0)
+        unlink(path);
+    }
+    closedir(d);
+  }
+  test_ns_peers = -2;
 }
 
 int main(void) {
@@ -367,6 +453,8 @@ int main(void) {
   test_lease();
   test_lease_live();
   test_lifecycle();
+  test_peer_classification();
+  test_global_exclusion();
 
   printf("multiarch unit: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
